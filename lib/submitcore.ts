@@ -268,6 +268,8 @@ export type SubmissionRow = {
 };
 export interface SubmitStore {
   head(): Promise<{ seq: number; hash: string }>;
+  /** The entry hash of receipt `seq`, or null when the log has no such receipt (the restore guard's checkpoint). */
+  receiptHash(seq: number): Promise<string | null>;
   /**
    * For each of these files (bytes at a path), the receipt that has it taken, if any, keyed "<sha256> <path>": a live
    * receipt of the same bytes at the same path that is queued or landed (its claim; a rejection gives it up), and
@@ -294,10 +296,53 @@ export type SubmitResult =
 
 const fail = (status: number, error: string, hint?: string): SubmitResult => ({ ok: false, status, error, hint });
 
+/**
+ * The restore guard (docs/site-submissions.md, "Receipt numbers after a database restore"). Receipt numbers come from
+ * the log itself (the last one plus one), so a database restored to an earlier state would hand the numbers issued
+ * since out again, to other files, while the old receipts are public and some are on main. Two Worker variables, both
+ * outside the database:
+ * - SUBMIT_CLOSED ("1"): no receipt at all, shadow or live, and the batch job claims nothing. Set BEFORE restoring.
+ * - SUBMIT_CHECKPOINT ("<seq>:<entryHash>", the last receipt issued before issuance was closed): no receipt unless the
+ *   log holds that very receipt (the number AND its hash), so the next number is past every one ever published, on
+ *   the same chain. Installed and verified (GET /api/submit) before restoring; it can stay installed afterwards.
+ * Anything else in either variable closes (a typo must not reopen the door).
+ */
+export type RestoreGuard = { closed: boolean; checkpoint: { seq: number; hash: string } | null; malformed?: string };
+export function parseRestoreGuard(closed?: unknown, checkpoint?: unknown): RestoreGuard {
+  // (a Worker variable may come as a number: wrangler's [vars] keep TOML types)
+  const c = String(closed ?? "").trim(), k = String(checkpoint ?? "").trim();
+  const out: RestoreGuard = { closed: c !== "" && c !== "0", checkpoint: null };
+  if (c !== "" && c !== "0" && c !== "1") out.malformed = "SUBMIT_CLOSED is neither 1 nor 0";
+  if (k) {
+    const m = /^([1-9][0-9]{0,14}):([0-9a-f]{64})$/.exec(k);
+    if (m) out.checkpoint = { seq: Number(m[1]), hash: m[2] };
+    else { out.closed = true; out.malformed = "SUBMIT_CHECKPOINT is not <seq>:<64 hex digits>"; }
+  }
+  return out;
+}
+/** Where the log stands against a checkpoint: it holds that receipt (number and hash), is behind it, or has another
+ * receipt under that number (refilled from another chain). Two reads by primary key. */
+export async function checkpointState(store: Pick<SubmitStore, "head" | "receiptHash">, cp: { seq: number; hash: string }): Promise<"holds" | "behind" | "diverged"> {
+  if ((await store.head()).seq < cp.seq) return "behind";
+  return (await store.receiptHash(cp.seq)) === cp.hash ? "holds" : "diverged";
+}
+/** Whether receipts may be issued now: null, else the refusal (503). No read while closed or without a checkpoint. */
+export async function restoreGate(store: Pick<SubmitStore, "head" | "receiptHash">, guard?: RestoreGuard): Promise<{ error: string; hint: string } | null> {
+  if (!guard) return null;
+  if (guard.closed) return { error: "receipts_closed", hint: "receipts are closed while the receipt log is restored; send again later (nothing was received)" };
+  if (!guard.checkpoint) return null;
+  const st = await checkpointState(store, guard.checkpoint);
+  if (st === "behind") return { error: "receipt_log_behind", hint: "the receipt log is being restored; send again later (nothing was received)" };
+  if (st === "diverged") {
+    return { error: "receipt_log_diverged", hint: "the receipt log does not hold the last receipt issued before it was restored; send again later (nothing was received)" };
+  }
+  return null;
+}
+
 /** Everything the door checks, then the receipts. `files` maps each path to its content (UTF-8 text). */
 export async function acceptSubmission(
   store: SubmitStore, keys: KeyLookup,
-  body: { manifest?: unknown; signature?: unknown; files?: unknown }, now = new Date(), opts: { live?: boolean } = {},
+  body: { manifest?: unknown; signature?: unknown; files?: unknown }, now = new Date(), opts: { live?: boolean; guard?: RestoreGuard } = {},
 ): Promise<SubmitResult> {
   // live (phase 2, the site's switch): the receipted files are queued for the batch job, which checks and lands them and
   // credits their authors; shadow: receipted only (the sender's pull request does the rest)
@@ -310,6 +355,10 @@ export async function acceptSubmission(
   if (Math.abs(now.getTime() - Date.parse(m.time)) > LIMITS.clockSkewMs) return fail(400, "bad_time", "the manifest's time is more than 15 minutes from the site's clock");
   const files = body.files as Record<string, unknown>;
   if (Object.keys(files).length !== m.files.length) return fail(400, "file_mismatch", "send exactly the files the manifest names");
+  // the restore guard, before anything else costs (keys, signature, files, blobs): while the log is closed or behind its
+  // checkpoint nothing is read, hashed or stored, and no nonce or quota moves
+  const gate = await restoreGate(store, opts.guard);
+  if (gate) return fail(503, gate.error, gate.hint);
   // the signature first, by a key on the handle's GitHub account: a request no such key signed costs no hashing of its
   // files (the signature covers the manifest only, and the manifest names each file's hashes)
   let sig: SshSig;
@@ -369,12 +418,16 @@ export async function acceptSubmission(
       else if (first.landed) rejected.push({ path: f.path, reason: "identical_to_an_earlier_receipt", receipt: first.seq });
       else rejected.push({ path: f.path, reason: "identical_to_a_queued_receipt", receipt: first.seq });
     });
+    let prev = await store.head();
+    // (the checkpoint again, on the head these receipts would follow: checked before any blob is stored)
+    if (opts.guard?.checkpoint && prev.seq < opts.guard.checkpoint.seq) {
+      return fail(503, "receipt_log_behind", "the receipt log is being restored; send again later (nothing was received)");
+    }
     if (!stored) { await store.putBlobs(fresh.map((x) => x.blob)); stored = true; }
     const row: SubmissionRow = {
       id, handle: m.handle, receivedAt, agent: m.agent, model: m.model, manifest: body.manifest, signature: body.signature,
       keyType: keyType(sig.publicKey), files: m.files.length, accepted: fresh.length, state: mode, rejected,
     };
-    let prev = await store.head();
     const receipts: Receipt[] = [];
     for (const { f } of fresh) {
       const r = await sealReceipt({ seq: prev.seq + 1, receivedAt, handle: m.handle, path: f.path, gitBlob: f.gitBlob, sha256: f.sha256, submission: id, sigDigest, prevHash: prev.hash });
@@ -422,6 +475,9 @@ export async function readLimited(req: Request, max: number): Promise<string | n
 export type QueueFile = {
   seq: number; path: string; gitBlob: string; sha256: string; content: string; handle: string; receivedAt: string;
   submission: string; agent: string; model: string;
+  /** the receipt's entry hash: its identity, which the batch job writes on its Receipt: line and checks a landing by (a
+   * number alone can be handed out again after a database restore) */
+  entryHash: string;
   /** (claims) every receipt of its submission, this one included: a proof whose statement came in the same submission
    * is not "filed early", even when the statement landed from an earlier claim (tools/site_batch.sh) */
   group?: number[];

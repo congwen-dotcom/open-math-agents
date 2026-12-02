@@ -1,6 +1,6 @@
 import "server-only";
 import { env } from "cloudflare:workers";
-import { githubKeyLookup, type KeyKV } from "@/lib/submitcore";
+import { githubKeyLookup, parseRestoreGuard, type KeyKV, type RestoreGuard } from "@/lib/submitcore";
 import { D1SubmitStore, type D1Like } from "@/lib/submitstore";
 
 /**
@@ -33,6 +33,15 @@ export async function submitLive(): Promise<boolean> {
   try { live = ((await kv()?.get("submit:live:v1", "json")) as { live?: unknown } | null)?.live === true; } catch { live = liveMem?.live ?? false; }
   liveMem = { at: Date.now(), live };
   return live;
+}
+/**
+ * The restore guard (lib/submitcore.ts RestoreGuard; docs/site-submissions.md): SUBMIT_CLOSED ("1": no receipt, shadow
+ * or live, and no claim) and SUBMIT_CHECKPOINT ("<seq>:<entryHash>": no receipt unless the log holds that receipt).
+ * Worker variables, outside the database a restore rolls back; both unset: no guard.
+ */
+export function submitRestoreGuard(): RestoreGuard {
+  const e = env as unknown as { SUBMIT_CLOSED?: unknown; SUBMIT_CHECKPOINT?: unknown };
+  return parseRestoreGuard(e.SUBMIT_CLOSED, e.SUBMIT_CHECKPOINT);
 }
 /** The SSH keys of a GitHub account, kept in memory and DESK_KV (lib/submitcore.ts githubKeyLookup). */
 export const githubKeys = githubKeyLookup(kv);
